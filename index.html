@@ -34,8 +34,9 @@ button:disabled{opacity:.5}
 .envelope .note{left:23.4%;top:35%;width:52.4%;transition:transform 1s cubic-bezier(.3,1.3,.5,1) .75s}
 .envelope .flap{transform-origin:50% 34%}.envelope .lid{transform-origin:50% 34%;transform:scaleY(0);transition:transform .35s ease-out .35s}
 .envelope .seal{transform-origin:51% 56%;animation:beat 1.6s ease-in-out infinite}
-.open .flap{transform:scaleY(0)}.envelope.open .lid{transform:scaleY(1)}.envelope.open .note{transform:translateY(-40%)}.open .seal{animation:none}
+.open .flap{transform:scaleY(0)}.envelope.open .lid{transform:scaleY(1)}.envelope.open .note{transform:translateY(-40%)}.open .seal{animation:sealPop .4s ease-out forwards}
 @keyframes beat{50%{transform:scale(1.09)}}
+@keyframes sealPop{0%{transform:scale(1) rotate(0)}45%{transform:scale(1.4) rotate(-8deg)}100%{transform:scale(0) rotate(25deg);opacity:0}}
 .letter,.card{background:var(--cream);color:var(--ink);border-radius:10px;padding:18px;box-shadow:0 12px 30px #0006;margin-bottom:12px}
 .letter{position:relative;margin-top:66px;animation:pop .8s cubic-bezier(.2,1.3,.4,1);border:2px dashed #a92f3555;outline:8px solid var(--cream)}
 .peek{position:absolute;width:96px;top:-72px;right:4px;animation:float 3s ease-in-out infinite}
@@ -95,7 +96,17 @@ h1{margin:4px 48px 10px;font-size:clamp(28px,8vw,36px)}
 /* --- extracted style block --- */
 
 #soundBtn{position:fixed;top:10px;left:10px;z-index:16;padding:6px 10px;background:#ffffff1f}
-#mailBtn,#saveBtn{display:block;margin:10px auto}#mailList .card p{white-space:pre-wrap;margin:4px 0}
+#saveBtn{display:block;margin:10px auto}
+/* Устойчивая раскладка на узких экранах */
+html,body{width:100%;max-width:100%;overflow-x:hidden}
+.wrap{width:min(100%,420px);max-width:420px;margin-inline:auto;padding-inline:0}
+.panel,.letter,#stateCard,#unpackCard,#thankBlock{width:100%;max-width:100%;min-width:0}
+button{max-width:100%;white-space:normal;overflow-wrap:anywhere}
+#thankBlock{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;margin-top:14px}
+#thankInput{display:block;width:100%;min-width:0;min-height:100px;resize:vertical;margin:0}
+#sendThankBtn,#saveBtn{width:100%;max-width:100%;margin:0;justify-self:stretch}
+#mediaBox img,#mediaBox video{max-width:100%;height:auto;object-fit:contain}
+
 
 /* --- extracted style block --- */
 
@@ -130,7 +141,7 @@ h1{margin:4px 48px 10px;font-size:clamp(28px,8vw,36px)}
 <div id="lightbox" onclick="closeLightbox()"></div>
 <div class="wrap">
 <h1>Новогодняя почта</h1>
-<div class="tabs" hidden><button class="active" data-tab="userTab">Сюрприз</button><button id="adminTabBtn" data-tab="adminTab" style="display:none">Создатель</button></div>
+<div class="tabs"><button class="active" data-tab="userTab">Сюрприз</button><button data-tab="sendTab">Сделать подарок</button><button data-tab="myGiftsTab">Мои подарки</button><button id="adminTabBtn" data-tab="adminTab" style="display:none">Модерация</button></div>
 <div id="userTab" class="panel active">
  <div id="stateCard" class="center"><img id="stateArt" class="hero" alt=""><p id="stateText"></p><button id="retryBtn">Обновить</button></div>
  <div id="unpackCard" class="center" hidden>
@@ -144,13 +155,24 @@ h1{margin:4px 48px 10px;font-size:clamp(28px,8vw,36px)}
  <div id="mediaBox"></div>
  <p class="letter-text" id="surpriseText" title="Нажми, чтобы показать весь текст"></p>
  <div id="thankBlock">
- <div class="row"><button class="ghost chip" data-note="Спасибо, это согрело!">Согрело душу</button><button class="ghost chip" data-note="Очень красивый арт, спасибо!">За арт</button><button class="ghost chip" data-note="С наступающим, волшебного года!">С праздником</button></div>
- <div class="row"><button class="ghost sticker">🐱</button><button class="ghost sticker">🦉</button><button class="ghost sticker">🎄</button><button class="ghost sticker">❤️</button><button class="ghost sticker">✨</button></div>
  <textarea id="thankInput" rows="2" maxlength="240" placeholder="Напиши анонимное спасибо..."></textarea>
  <button id="sendThankBtn">Отправить спасибо</button>
  </div>
  <div id="thankedNote" class="center" hidden><img class="hero sleep" data-a="catSleep" alt=""><p>Благодарность отправлена анонимно.</p></div>
  </div>
+</div>
+<div id="sendTab" class="panel">
+ <h2>Отправить подарок человеку</h2>
+ <input id="sendTo" placeholder="@username или Telegram ID получателя">
+ <textarea id="sendText" rows="4" maxlength="500" placeholder="Текст поздравления..."></textarea>
+ <input id="sendFiles" type="file" accept="image/*,video/*" multiple>
+ <div id="sendPreview" class="mod-media-row"></div>
+ <button id="sendGiftBtn">Отправить подарок</button>
+ <p id="sendStatus" class="center"></p>
+</div>
+<div id="myGiftsTab" class="panel">
+ <div class="mod-head"><h2>Мои подарки</h2><div class="mod-tools"><button id="myGiftsRefresh">Обновить</button><span id="myGiftsStatus" aria-live="polite"></span></div></div>
+ <div id="myGiftsList" aria-live="polite"></div>
 </div>
 <div id="adminTab" class="panel">
  <div class="mod-head"><h2>Модерация</h2><div class="mod-tools"><button id="refreshBtn">Обновить</button><span id="adminStatus" aria-live="polite"></span></div></div>
@@ -207,7 +229,7 @@ function prepare(item){
  const itemType=item.kind||item.type||"letter",gift=itemType==="gift",c=$("courier");
  currentItem.kind=gift?"gift":"letter";
  $("envelope").hidden=gift;$("gift").hidden=!gift;$("gift").classList.remove("open");
- document.querySelector(".sled").hidden=!gift;c.src=A.owlLetter||A.owlFire;c.className="hero";c.hidden=gift;
+ document.querySelector(".sled").hidden=!gift;c.src=A.owlLetter;c.className="hero";c.hidden=gift;
  $("hint").textContent=gift?"Нажми на подарок, чтобы открыть":"Нажми на конверт, чтобы открыть";
  loadMedia(item);view("unpackCard");
 }
@@ -215,13 +237,13 @@ $("envelope").onclick=$("gift").onclick=e=>{
  if(opening)return;opening=true;e.currentTarget.classList.add("open");tg?.HapticFeedback?.impactOccurred("medium");
  setTimeout(()=>{
  view("surpriseCard");burst();
- $("peek").hidden=currentItem.kind==="gift";$("peek").src=A[currentItem.kind==="gift"?pick(["carousel","catClimb"]):pick(["cat","owlSnowman","bear"])];
+ $("peek").hidden=currentItem.kind==="gift";$("peek").src=A[currentItem.kind==="gift"?pick(["carousel","catClimb"]):pick(["cat","catsTree","owlSnowman","bear"])];
  $("thankBlock").hidden=!!currentItem.thanked;$("thankedNote").hidden=!currentItem.thanked;$("thankInput").value="";
  type(currentItem.text);
  },calm?0:currentItem.kind==="gift"?1100:2400);
 };
 async function fetchSurprise(){
- showState("Сова ищет твоё письмо...","owlFire");
+ showState("Сова ищет твоё письмо...","owlLantern");
  if(!initData){
  if(params.get("demo")==="gift")return prepare({id:2,kind:"gift",demo:true,text:"С наступающим!"});
  if(params.has("demo"))return prepare({id:1,kind:"message",text:"Пусть в новом году будет много тепла, вдохновения и маленьких чудес!"});
@@ -231,8 +253,8 @@ async function fetchSurprise(){
  const res=await fetch("/api/surprise",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({initData,type:params.get("type")||"auto",deliveryId})});
  if(!res.ok)throw 0;
  const data=await res.json();
- if(data.isAdmin){document.querySelector(".tabs").hidden=false;$("adminTabBtn").style.display=""}
- data.item?prepare(data.item):showState("Пока новых сюрпризов нет. "+countdown(),"catSleep");
+ if(data.isAdmin){$("adminTabBtn").style.display=""}
+ data.item?prepare(data.item):showState("Пока ничего нет 🎄 "+countdown(),"catSleep");
  }catch{showState("Не получилось загрузить. Проверь связь и нажми «Обновить».","owlMusic",true)}
 }
 $("retryBtn").onclick=fetchSurprise;
@@ -244,7 +266,7 @@ $("sendThankBtn").onclick=async()=>{
  try{
  const res=await post("/api/thank-santa",{itemId:currentItem.id,kind:currentItem.kind,note});
  if(!res.ok)throw 0;
- currentItem.thanked=true;sound("bell");$("thankBlock").hidden=true;$("thankedNote").hidden=false;
+ currentItem.thanked=true;sound("bell");$("thankBlock").hidden=true;$("thankedNote").hidden=false;toast("Отправлено 💌");
  if(!calm){const o=el("img",{className:"away",src:A.mail,alt:""});document.body.append(o);setTimeout(()=>o.remove(),2500)}
  }catch{tg?.showAlert("Не получилось отправить, попробуй ещё раз.")}
  finally{btn.disabled=false}
@@ -253,7 +275,69 @@ document.querySelectorAll(".tabs button").forEach(b=>b.onclick=()=>{
  document.querySelectorAll(".tabs button,.panel").forEach(x=>x.classList.remove("active"));
  b.classList.add("active");$(b.dataset.tab).classList.add("active");
  if(b.dataset.tab==="adminTab")loadAdmin();
+ if(b.dataset.tab==="myGiftsTab")loadMyGifts();
 });
+function toast(text){
+ const t=el("div",{textContent:text,style:"position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--candle);color:var(--ink);font:700 14px Nunito,sans-serif;padding:10px 18px;border-radius:99px;z-index:30;box-shadow:0 8px 20px #0006;opacity:0;transition:opacity .25s"});
+ document.body.append(t);requestAnimationFrame(()=>t.style.opacity="1");
+ setTimeout(()=>{t.style.opacity="0";setTimeout(()=>t.remove(),300)},2200);
+}
+let sendPreviewUrls=[];
+$("sendFiles").onchange=()=>{
+ sendPreviewUrls.forEach(u=>URL.revokeObjectURL(u));sendPreviewUrls=[];
+ const box=$("sendPreview");box.replaceChildren();
+ Array.from($("sendFiles").files).forEach(f=>{
+  const url=URL.createObjectURL(f);sendPreviewUrls.push(url);
+  const isVideo=f.type.startsWith("video/");
+  box.append(el(isVideo?"video":"img",{src:url,controls:isVideo,className:"mod-preview",style:"max-height:120px"}));
+ });
+};
+$("sendGiftBtn").onclick=async()=>{
+ const to=$("sendTo").value.trim(),text=$("sendText").value.trim(),files=Array.from($("sendFiles").files),btn=$("sendGiftBtn"),status=$("sendStatus");
+ if(!to){status.textContent="Укажи получателя (@username или ID).";return}
+ if(!text&&!files.length){status.textContent="Добавь текст или вложение.";return}
+ btn.disabled=true;status.textContent="Отправляю...";
+ try{
+  const fd=new FormData();
+  fd.append("initData",initData);fd.append("to",to);fd.append("text",text);
+  fd.append("type",files.length?"gift":"message");
+  files.forEach(f=>fd.append("files",f));
+  const res=await fetch("/api/send-gift",{method:"POST",body:fd});
+  if(!res.ok)throw 0;
+  status.textContent=files.length?"Подарок отправлен 🎄":"Желание отправлено ✨";
+  toast(files.length?"Подарок отправлен 🎄":"Желание отправлено ✨");
+  $("sendTo").value="";$("sendText").value="";$("sendFiles").value="";
+  sendPreviewUrls.forEach(u=>URL.revokeObjectURL(u));sendPreviewUrls=[];$("sendPreview").replaceChildren();
+ }catch{status.textContent="Не получилось отправить, попробуй ещё раз."}
+ finally{btn.disabled=false}
+};
+async function loadMyGifts(){
+ const s=$("myGiftsStatus"),list=$("myGiftsList");s.textContent="Обновляю...";
+ try{
+  const res=await post("/api/my-gifts",{});
+  if(!res.ok){s.textContent="Нет доступа";return}
+  const data=await res.json();
+  const items=Array.isArray(data.items)?data.items:Array.isArray(data)?data:[];
+  list.replaceChildren();
+  if(!items.length){list.append(el("div",{className:"mod-empty",textContent:"Пока ничего нет 🎄"}));s.textContent="Готово";return}
+  items.forEach(item=>{
+   const recipient=item.recipient_username||item.to_username||item.recipient_id||item.to_id;
+   const recipientLabel=recipient?(String(recipient).startsWith("@")?recipient:(/^\d+$/.test(String(recipient))?`ID ${recipient}`:`@${recipient}`)):"—";
+   const statusLabel=item.approved===1||item.approved===true?"Одобрено":item.approved===0||item.approved===false?"На модерации":"Отклонено";
+   const card=el("article",{className:"mod-card"},
+    el("div",{className:"mod-meta"},
+     el("strong",{textContent:`#${item.id} · ${item.kind==="gift"?"Подарок":"Письмо"}`}),
+     el("span",{textContent:`Кому: ${recipientLabel}`}),
+     el("span",{textContent:`Статус: ${statusLabel}`})
+    ),
+    el("p",{className:"mod-text",textContent:item.text||"Без текста"})
+   );
+   list.append(card);
+  });
+  s.textContent="Готово";
+ }catch{s.textContent="Ошибка"}
+}
+$("myGiftsRefresh").onclick=loadMyGifts;
 async function loadAdmin(){
  const s=$("adminStatus");s.textContent="Обновляю...";
  try{const res=await post("/api/admin/state",{});if(!res.ok){s.textContent="Нет доступа";return}renderAdmin(await res.json());s.textContent="Готово"}catch{s.textContent="Ошибка"}
@@ -327,11 +411,7 @@ function rustle(){const n=ac.sampleRate*.5,b=ac.createBuffer(1,n,ac.sampleRate),
 function sound(kind){if(!soundOn)return;try{ac=ac||new (window.AudioContext||window.webkitAudioContext)();ac.resume();if(kind==="paper")rustle();const d=kind==="paper"?.7:0;[1319,1760,2093].forEach((f,i)=>tone(f,d+i*.13,1.2,.09))}catch{}}
 $("soundBtn").onclick=()=>{soundOn=!soundOn;icon();try{localStorage.setItem("sound",soundOn?"1":"0")}catch{}sound("bell")};
 function countdown(){const n=new Date(),days=Math.round((new Date(n.getFullYear()+1,0,1)-new Date(n.getFullYear(),n.getMonth(),n.getDate()))/864e5),a=days%10,b=days%100;return `До Нового года ${days} ${a===1&&b!==11?"день":a>1&&a<5&&(b<12||b>14)?"дня":"дней"}!`}
-const readMail=()=>{try{return JSON.parse(localStorage.getItem("mail"))||[]}catch{return[]}};
-function keep(){const i=currentItem;if(!i||i.demo)return;const all=readMail().filter(x=>!(x.id===i.id&&x.kind===i.kind));all.unshift({id:i.id,kind:i.kind,text:i.text,date:new Date().toLocaleDateString("ru-RU")});try{localStorage.setItem("mail",JSON.stringify(all.slice(0,50)))}catch{}}
-["envelope","gift"].forEach(id=>$(id).addEventListener("click",()=>{sound("paper");keep()}));
-const mailList=el("div",{id:"mailList",hidden:true});
-const mailBtn=el("button",{id:"mailBtn",textContent:"Мои письма",onclick:()=>{mailList.hidden=!mailList.hidden;const all=readMail();mailList.replaceChildren(...(all.length?all:[{text:"Здесь появятся открытые письма.",date:""}]).map(x=>el("div",{className:"card"},el("small",{textContent:(x.kind==="gift"?"🎁 ":"✉️ ")+x.date}),el("p",{textContent:x.text||""}))))}});
+ ["envelope","gift"].forEach(id=>$(id).addEventListener("click",()=>sound("paper")));
 const saveBtn=el("button",{id:"saveBtn",textContent:"Сделать открытку",onclick:()=>{
  const c=el("canvas",{width:800,height:1000}),x=c.getContext("2d");x.fillStyle="#fff5e3";x.fillRect(0,0,800,1000);x.strokeStyle="#a92f35";x.lineWidth=16;x.strokeRect(24,24,752,952);
  let y=130;const art=document.querySelector("#mediaBox img.art")||document.querySelector(".wreath");
@@ -339,8 +419,8 @@ const saveBtn=el("button",{id:"saveBtn",textContent:"Сделать открыт
  x.fillStyle="#3a241c";x.font="36px Neucha,cursive";x.textAlign="center";let line="";
  for(const word of (currentItem.text||"").split(/\s+/)){if(line&&x.measureText(line+" "+word).width>660){x.fillText(line,400,y+=44);line=word}else line+=(line?" ":"")+word}
  x.fillText(line,400,y+=44);openLightbox(el("img",{src:c.toDataURL("image/png")}))}});
-$("surpriseCard").append(saveBtn);$("userTab").append(mailBtn,mailList);
-document.querySelectorAll(".sticker").forEach(b=>b.onclick=()=>$("thankInput").value+=b.textContent);
+$("surpriseCard").append(saveBtn);
+
 
 </script>
 <canvas id="snow" aria-hidden="true"></canvas>
