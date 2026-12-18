@@ -82,7 +82,28 @@ CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, sender_id INTEGER,
   recipient_id INTEGER, content_type TEXT DEFAULT 'text', text TEXT, file_id TEXT,
   seen INTEGER DEFAULT 0, thanked INTEGER DEFAULT 0, approved INTEGER DEFAULT 1);
 """
-db = sqlite3.connect(DB_PATH)
+
+
+def connect_db(path):
+    candidates = [path]
+    if path != "/data/santa.db":
+        candidates.append("/data/santa.db")
+    candidates.extend(["santa.db", "/tmp/santa.db"])
+    for p in candidates:
+        try:
+            d = os.path.dirname(p)
+            if d:
+                os.makedirs(d, exist_ok=True)
+            conn = sqlite3.connect(p)
+            conn.execute("SELECT 1")
+            logging.info("SQLite DB opened: %s", p)
+            return conn
+        except Exception as e:
+            logging.warning("SQLite path %s failed: %s", p, e)
+    raise RuntimeError("No writable SQLite path")
+
+
+db = connect_db(DB_PATH)
 db.row_factory = sqlite3.Row
 db.executescript(SCHEMA)
 db.executescript("""
@@ -166,6 +187,7 @@ def pair_status():
             "received": delivered,
             "done": bool(r["done"]),
             "gift_approved": r["gift_approved"],
+            "gift_id": r["gift_id"],
             "created": r["created"],
         })
     return result
@@ -370,10 +392,11 @@ async def publish(bot, kind, item_id):
         if row["recipient_id"] is None:
             await match_words(bot)
     else:
-        run("UPDATE wishes SET done=1 WHERE id=?", row["wish_id"])
-        wish = one("SELECT wish_text FROM wishes WHERE id=?", row["wish_id"])
-        if wish:  # напоминаем, что именно человек загадывал
-            await notify(bot, row["recipient_id"], f"✨ Ты загадывал:\n\n{wish['wish_text']}")
+        if row["wish_id"]:
+            run("UPDATE wishes SET done=1 WHERE id=?", row["wish_id"])
+            wish = one("SELECT wish_text FROM wishes WHERE id=?", row["wish_id"])
+            if wish:  # напоминаем, что именно человек загадывал
+                await notify(bot, row["recipient_id"], f"✨ Ты загадывал:\n\n{wish['wish_text']}")
         delivered = await notify(bot, row["recipient_id"], "🎁 Тебе пришёл подарок от тайного Санты!",
                                  open_button("gift", item_id))
         if not delivered:
@@ -393,7 +416,7 @@ async def reject(bot, kind, item_id):
     if not row or row["approved"] == -1:
         return False
     run(f"UPDATE {TABLES[kind]} SET approved=-1 WHERE id=?", item_id)
-    if kind == "gift":
+    if kind == "gift" and row["wish_id"]:
         run("UPDATE wishes SET done=0 WHERE id=?", row["wish_id"])
     await notify(bot, row[SENDERS[kind]],
                  "Ай-ай-ай, ты был плохим мальчиком/девочкой. Санта проверил, и ты оказался "
@@ -472,11 +495,22 @@ async def create_gift(bot, wish, sender_id, text, parts, credit=None):
     return True
 
 
+async def create_direct_gift(bot, sender_id, recipient_id, text, parts, credit=None):
+    content_type = parts[0][0] if parts else "text"
+    file_id = parts[0][1] if parts else None
+    gift_id = run(
+        "INSERT INTO gifts(wish_id,sender_id,recipient_id,content_type,text,file_id,approved,created,credit) "
+        "VALUES(NULL,?,?,?,?,?,0,?,?)", sender_id, recipient_id, content_type,
+        text, file_id, time.time(), credit).lastrowid
+    for kind, part_file, part_text in parts:
+        run("INSERT INTO parts(gift_id,kind,file_id,text) VALUES(?,?,?,?)",
+            gift_id, kind, part_file, part_text)
+    await submit(bot, "gift", gift_id)
+    return gift_id
+
+
 async def match_words(bot):
-    """Раздаёт добрые слова так, чтобы каждый получил примерно столько, сколько отправил.
-    Жадный выбор на нечётном числе участников застревает (последний остаётся без слов),
-    поэтому раскладываем ожидающие письма несколько раз в случайном порядке
-    и берём лучший вариант: меньше недоставленных, затем меньше перекос."""
+    """Раздаёт добрые слова так, чтобы каждый получил примерно столько, сколько отправил."""
     waiting = db.execute("SELECT * FROM messages WHERE recipient_id IS NULL "
                          "AND approved=1 ORDER BY id").fetchall()
     if not waiting:
@@ -1224,12 +1258,23 @@ def check_init_data(init_data):
         raise web.HTTPUnauthorized()
 
 
+def init_header(request):
+    return (request.headers.get("X-Telegram-Init-Data")
+            or request.headers.get("X-Init-Data", ""))
+
+
 async def read_user(request, admin=False):
+    body = {}
+    if request.method == "POST":
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+    init_data = init_header(request) or body.get("initData", "") or body.get("init_data", "")
     try:
-        body = await request.json()
-        user_id = check_init_data(body.get("initData", ""))
-    except (ValueError, AttributeError):
-        raise web.HTTPBadRequest()
+        user_id = check_init_data(init_data)
+    except Exception:
+        raise web.HTTPUnauthorized()
     if is_banned(user_id):
         raise web.HTTPForbidden()
     if admin and user_id != ADMIN_ID:
@@ -1239,7 +1284,7 @@ async def read_user(request, admin=False):
 
 def authed(request):
     """Пользователь по подписи Telegram; заблокированным доступ закрыт."""
-    user_id = check_init_data(request.headers.get("X-Init-Data", ""))
+    user_id = check_init_data(init_header(request))
     if is_banned(user_id):
         raise web.HTTPForbidden()
     return user_id
@@ -1370,8 +1415,10 @@ async def index(request):
         files = ", ".join(sorted(p.name for p in ROOT.iterdir()))
         raise web.HTTPNotFound(text=f"{VERSION}: нет index.html. Есть только: {files}")
     html = page.read_text(encoding="utf-8")
-    head, sep, tail = html.rpartition("</body>")
-    html = head + EXTRA + sep + tail if sep else html + EXTRA
+    is_v6 = ('id="userTab"' in html or 'data-tab="userTab"' in html or 'id="adminTab"' in html)
+    if not is_v6:
+        head, sep, tail = html.rpartition("</body>")
+        html = head + EXTRA + sep + tail if sep else html + EXTRA
     response = web.Response(text=html, content_type="text/html", headers={"Cache-Control": "no-cache"})
     response.enable_compression()
     return response
@@ -1390,7 +1437,7 @@ def item_json(kind, row):
 async def surprise(request):
     user_id, body = await read_user(request)
     tables = {"gift": "gifts", "message": "messages"}
-    wanted, item_id = body.get("type"), body.get("deliveryId")
+    wanted, item_id = body.get("type"), body.get("deliveryId") or body.get("delivery_id")
     found = None
     if wanted in tables and item_id:
         row = one(f"SELECT * FROM {tables[wanted]} WHERE id=? AND recipient_id=? AND approved=1",
@@ -1451,67 +1498,93 @@ UPLOADING = set()  # у кого отправка подарка из «Почт
 
 
 async def app_send_gift(request):
-    """Подарок, собранный в мини-приложении: текст и файлы."""
-    user_id = check_init_data(request.headers.get("X-Init-Data", ""))
+    """Подарок, собранный в мини-приложении: текст и файлы (в текущее желание или напрямую по @/ID)."""
+    user_id = check_init_data(init_header(request))
     if is_banned(user_id):
         raise web.HTTPForbidden()
-    wish = current_wish(user_id)
-    if not wish:
-        raise web.HTTPNotFound()
     if user_id in UPLOADING:
-        raise web.HTTPConflict()  # прошлая отправка ещё не закончилась
+        raise web.HTTPConflict()
     UPLOADING.add(user_id)
-    bot, text, parts, credit = request.app["bot"], "", [], None
-    stored = []  # (id сообщения в служебном чате, file_id), чтобы убрать лишнее при ошибке
+    bot = request.app["bot"]
+    text, parts, credit, to_raw = "", [], None, ""
+    stored = []
     try:
-        async for field in await request.multipart():
-            if field.name == "text":
-                text = (await field.text()).strip()[:GIFT_TEXT_MAX]
-                if user_id != ADMIN_ID and has_contact(text):
+        ctype = request.headers.get("Content-Type", "")
+        if "application/json" in ctype:
+            body = await request.json()
+            text = str(body.get("text") or body.get("sendText") or "").strip()[:GIFT_TEXT_MAX]
+            to_raw = str(body.get("to") or body.get("sendTo") or body.get("recipient") or "").strip()
+            raw_credit = str(body.get("credit") or "").strip()
+            if raw_credit:
+                credit = clean_credit(raw_credit)
+                if not credit:
                     raise web.HTTPBadRequest()
-            elif field.name == "credit":
-                raw = (await field.text()).strip()
-                if raw:
-                    credit = clean_credit(raw)
-                    if not credit:
+        else:
+            async for field in await request.multipart():
+                if field.name in ("text", "sendText"):
+                    text = (await field.text()).strip()[:GIFT_TEXT_MAX]
+                    if user_id != ADMIN_ID and has_contact(text):
                         raise web.HTTPBadRequest()
-            elif field.name == "files" and field.filename:
-                if len(parts) >= MAX_PARTS:
-                    raise web.HTTPUnprocessableEntity()  # больше десяти файлов
-                data = bytearray()
-                while chunk := await field.read_chunk():
-                    data += chunk
-                    if len(data) > MAX_FILE:
-                        raise web.HTTPRequestEntityTooLarge(max_size=MAX_FILE, actual_size=len(data))
-                mime = field.headers.get("Content-Type", "")
-                kind = ("animation" if mime == "image/gif" else "photo" if mime in ("image/jpeg", "image/png", "image/webp")
-                        else "video" if mime == "video/mp4" else "audio" if mime.startswith("audio/") else "document")
-                if kind == "photo" and len(data) > 10 * 1024 * 1024:
-                    kind = "document"  # фото больше 10 МБ Telegram не принимает
-                # файл тихо кладётся в служебный чат, чтобы получить file_id
-                try:
-                    sent = await getattr(bot, f"send_{kind}")(
-                        STORAGE_CHAT_ID, BufferedInputFile(bytes(data), field.filename),
-                        disable_notification=True)
-                except Exception:
-                    logging.exception("Не удалось загрузить файл в Telegram")
-                    raise web.HTTPBadGateway()
-                media = getattr(sent, kind, None) or sent.document
-                if kind == "photo":
-                    media = sent.photo[-1]
-                else:
-                    kind = kind if getattr(sent, kind, None) else "document"
-                stored.append((sent.message_id, media.file_id))
-                parts.append((kind, media.file_id, ""))
+                elif field.name in ("to", "sendTo", "recipient"):
+                    to_raw = (await field.text()).strip()
+                elif field.name == "credit":
+                    raw = (await field.text()).strip()
+                    if raw:
+                        credit = clean_credit(raw)
+                        if not credit:
+                            raise web.HTTPBadRequest()
+                elif field.name in ("files", "file") and field.filename:
+                    if len(parts) >= MAX_PARTS:
+                        raise web.HTTPUnprocessableEntity()
+                    data = bytearray()
+                    while chunk := await field.read_chunk():
+                        data += chunk
+                        if len(data) > MAX_FILE:
+                            raise web.HTTPRequestEntityTooLarge(max_size=MAX_FILE, actual_size=len(data))
+                    mime = field.headers.get("Content-Type", "")
+                    kind = ("animation" if mime == "image/gif" else "photo" if mime in ("image/jpeg", "image/png", "image/webp")
+                            else "video" if mime == "video/mp4" else "audio" if mime.startswith("audio/") else "document")
+                    if kind == "photo" and len(data) > 10 * 1024 * 1024:
+                        kind = "document"
+                    try:
+                        sent = await getattr(bot, f"send_{kind}")(
+                            STORAGE_CHAT_ID, BufferedInputFile(bytes(data), field.filename),
+                            disable_notification=True)
+                    except Exception:
+                        logging.exception("Не удалось загрузить файл в Telegram")
+                        raise web.HTTPBadGateway()
+                    media = getattr(sent, kind, None) or sent.document
+                    if kind == "photo":
+                        media = sent.photo[-1]
+                    else:
+                        kind = kind if getattr(sent, kind, None) else "document"
+                    stored.append((sent.message_id, media.file_id))
+                    parts.append((kind, media.file_id, ""))
         if not text and not parts:
             raise web.HTTPBadRequest()
-        if not await create_gift(bot, wish, user_id, text, parts, credit):
-            raise web.HTTPConflict()
-        set_state(user_id, None)
-        run("DELETE FROM parts WHERE draft_user=?", user_id)
+
+        if to_raw:
+            target = to_raw.lstrip("@")
+            row = one("SELECT id FROM users WHERE username=? COLLATE NOCASE", target)
+            if not row and target.isdecimal():
+                row = one("SELECT id FROM users WHERE id=?", int(target))
+            if not row:
+                raise web.HTTPNotFound()
+            recipient_id = row["id"]
+            if recipient_id == user_id:
+                raise web.HTTPBadRequest()
+            await create_direct_gift(bot, user_id, recipient_id, text, parts, credit)
+        else:
+            wish = current_wish(user_id)
+            if not wish:
+                raise web.HTTPNotFound()
+            if not await create_gift(bot, wish, user_id, text, parts, credit):
+                raise web.HTTPConflict()
+            set_state(user_id, None)
+            run("DELETE FROM parts WHERE draft_user=?", user_id)
     finally:
         UPLOADING.discard(user_id)
-        for message_id, file_id in stored:  # файлы, которые не вошли ни в один подарок
+        for message_id, file_id in stored:
             if not one("SELECT 1 FROM parts WHERE file_id=? AND gift_id IS NOT NULL", file_id):
                 try:
                     await bot.delete_message(STORAGE_CHAT_ID, message_id)
@@ -1551,7 +1624,7 @@ async def music(request):
 
 
 async def admin_media(request):
-    if check_init_data(request.headers.get("X-Init-Data", "")) != ADMIN_ID:
+    if check_init_data(init_header(request)) != ADMIN_ID:
         raise web.HTTPForbidden()
     table = {"gift": "gifts", "message": "messages"}.get(request.match_info["entity"])
     if not table:
@@ -1559,7 +1632,7 @@ async def admin_media(request):
     row = one(f"SELECT * FROM {table} WHERE id=?", int(request.match_info["id"]))
     if not row:
         raise web.HTTPNotFound()
-    if table == "gifts":  # ?part=N выбирает вложение, по умолчанию первое
+    if table == "gifts":
         files = [p for p in gift_parts(row) if p["file_id"]]
         number = request.query.get("part", "0")
         if not number.isdecimal() or int(number) >= len(files):
@@ -1577,7 +1650,7 @@ async def thank(request):
     if not table or not note:
         raise web.HTTPBadRequest()
     row = one(f"SELECT * FROM {table} WHERE id=? AND recipient_id=? AND thanked=0 AND approved=1",
-              body.get("itemId"), user_id)
+              body.get("itemId") or body.get("item_id"), user_id)
     if not row:
         raise web.HTTPNotFound()
     run(f"UPDATE {table} SET thanked=1 WHERE id=?", row["id"])
@@ -1666,21 +1739,82 @@ async def admin_overview(request):
     })
 
 
-async def admin_rematch_api(request):
-    """Пересобрать Санту для желаний без исполнителя.
+async def admin_wishes_api(request):
+    await read_user(request, admin=True)
+    rows = db.execute("""
+        SELECT w.*, u.username AS author_username
+        FROM wishes w
+        LEFT JOIN users u ON u.id = w.author_id
+        WHERE w.approved = 1
+        ORDER BY w.id DESC
+    """).fetchall()
+    return web.json_response([{
+        "id": r["id"],
+        "user_id": r["author_id"],
+        "username": r["author_username"],
+        "wish_text": r["wish_text"],
+        "santa_id": r["santa_id"],
+        "done": bool(r["done"]),
+        "created_at": r["created"],
+        "active": bool(r["done"] == 0),
+    } for r in rows])
 
-    body: {} — назначить всем «висящим»
-          {"wishIds": [1,2,3]} — только выбранным
-    """
+
+async def admin_gifts_api(request):
+    await read_user(request, admin=True)
+    rows = db.execute("""
+        SELECT g.*, uf.username AS from_username, ut.username AS to_username
+        FROM gifts g
+        LEFT JOIN users uf ON uf.id = g.sender_id
+        LEFT JOIN users ut ON ut.id = g.recipient_id
+        ORDER BY g.id DESC
+    """).fetchall()
+    return web.json_response([{
+        "id": r["id"],
+        "wish_id": r["wish_id"],
+        "from_id": r["sender_id"],
+        "from_name": r["from_username"] or str(r["sender_id"]),
+        "to_id": r["recipient_id"],
+        "to_name": r["to_username"] or str(r["recipient_id"]),
+        "text": r["text"] or "",
+        "status": ("approved" if r["approved"] == 1
+                   else "rejected" if r["approved"] == -1 else "pending"),
+        "created_at": r["created"],
+    } for r in rows])
+
+
+async def admin_pairs_api(request):
+    await read_user(request, admin=True)
+    pairs = pair_status()
+    return web.json_response([{
+        "wish_id": p["wish_id"],
+        "santa_id": p["santa_id"],
+        "santa_name": p["santa"],
+        "recipient_id": p["recipient_id"],
+        "recipient_name": p["recipient"],
+        "sent": p["sent"],
+        "received": p["received"],
+        "gift_id": p.get("gift_id"),
+    } for p in pairs])
+
+
+async def admin_rematch_api(request):
+    """Пересобрать Санту для желаний без исполнителя."""
     user_id, body = await read_user(request, admin=True)
     bot = request.app["bot"]
-    wish_ids = body.get("wishIds") or []
+    wish_ids = body.get("wishIds") or body.get("wish_ids") or []
+    user_ids = body.get("user_ids") or body.get("userIds") or []
 
     if wish_ids:
         rows = db.execute(
             f"SELECT * FROM wishes WHERE id IN ({','.join('?' * len(wish_ids))}) "
             "AND approved=1 AND done=0 AND santa_id IS NULL",
             *wish_ids).fetchall()
+    elif user_ids:
+        rows = db.execute(
+            f"SELECT * FROM wishes WHERE author_id IN ({','.join('?' * len(user_ids))}) "
+            "AND approved=1 AND done=0 AND santa_id IS NULL",
+            *user_ids).fetchall()
     else:
         rows = db.execute(
             "SELECT * FROM wishes WHERE approved=1 AND done=0 AND santa_id IS NULL "
@@ -1707,7 +1841,38 @@ async def admin_rematch_api(request):
             "santa_id": santa["id"],
             "santa": who(santa["id"]),
         })
-    return web.json_response({"assigned": assigned, "skipped": skipped})
+    return web.json_response({"ok": True, "assigned": assigned, "skipped": skipped})
+
+
+async def my_gifts_api(request):
+    user_id, _ = await read_user(request)
+    out_rows = db.execute(
+        "SELECT g.*, u.username AS to_username FROM gifts g "
+        "LEFT JOIN users u ON u.id = g.recipient_id "
+        "WHERE g.sender_id = ? ORDER BY g.id DESC LIMIT 50", (user_id,)).fetchall()
+    in_rows = db.execute(
+        "SELECT g.*, u.username AS from_username FROM gifts g "
+        "LEFT JOIN users u ON u.id = g.sender_id "
+        "WHERE g.recipient_id = ? AND g.approved = 1 ORDER BY g.id DESC LIMIT 50",
+        (user_id,)).fetchall()
+
+    def pack(rows, peer_col):
+        return [{
+            "id": r["id"],
+            "peer": r[peer_col] or "",
+            "text": r["text"] or "",
+            "status": ("approved" if r["approved"] == 1
+                       else "rejected" if r["approved"] == -1 else "pending"),
+            "created_at": r["created"],
+        } for r in rows]
+
+    outgoing = pack(out_rows, "to_username")
+    incoming = pack(in_rows, "from_username")
+    return web.json_response({
+        "outgoing": outgoing,
+        "incoming": incoming,
+        "items": outgoing + incoming,
+    })
 
 
 async def admin_send_gift(request):
@@ -1731,10 +1896,10 @@ async def admin_moderate(request):
     if not table or value is None:
         raise web.HTTPBadRequest()
     action = publish if value == 1 else reject
-    changed = await action(request.app["bot"], body["entity"], body.get("entityId"))
+    changed = await action(request.app["bot"], body["entity"], body.get("entityId") or body.get("entity_id"))
     if not changed:
         raise web.HTTPConflict()
-    log_decision(body["entity"], int(body["entityId"]), body["action"], "приложение")
+    log_decision(body["entity"], int(body.get("entityId") or body.get("entity_id")), body["action"], "приложение")
     return web.json_response({"ok": True})
 
 
@@ -1750,10 +1915,22 @@ def make_app(bot):
         web.post("/api/task", task),
         web.get(r"/api/wish-media/{id:\d+}/{n:\d+}", wish_media),
         web.post("/api/send-gift", app_send_gift),
+        web.post("/api/send", app_send_gift),
         web.post("/api/thank-santa", thank),
+        # --- мои подарки ---
+        web.get("/api/my/gifts", my_gifts_api),
+        web.post("/api/my/gifts", my_gifts_api),
         # --- админка ---
         web.post("/api/admin/state", admin_state),
+        web.post("/api/admin/queue", admin_state),
         web.post("/api/admin/overview", admin_overview),
+        web.get("/api/admin/overview", admin_overview),
+        web.get("/api/admin/wishes", admin_wishes_api),
+        web.post("/api/admin/wishes", admin_wishes_api),
+        web.get("/api/admin/gifts", admin_gifts_api),
+        web.post("/api/admin/gifts", admin_gifts_api),
+        web.get("/api/admin/pairs", admin_pairs_api),
+        web.post("/api/admin/pairs", admin_pairs_api),
         web.post("/api/admin/rematch", admin_rematch_api),
         web.post("/api/admin/send-gift", admin_send_gift),
         web.post("/api/admin/moderate", admin_moderate),
